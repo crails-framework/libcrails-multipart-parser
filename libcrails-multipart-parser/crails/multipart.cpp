@@ -1,193 +1,175 @@
-#include <crails/server.hpp>
-#include <crails/utils/string.hpp>
 #include <crails/utils/random_string.hpp>
 #include <crails/params.hpp>
 #include <crails/logger.hpp>
-#include <crails/utils/parse_cookie_values.hpp>
-#include <boost/lexical_cast.hpp>
+#include <crails/mime/header_params.hpp>
+#include <boost/algorithm/string/case_conv.hpp>
 #include "multipart.hpp"
-#include <fstream>
-#include <regex>
 
 using namespace std;
 using namespace Crails;
 
-void MultipartParser::parse(Params& params)
+static string cgi_to_datatree_key(const string& field)
 {
-  bool blocked;
+  string key;
 
-  do
+  for (char c : field)
   {
-    blocked = true;
-    if (parsed_state == 0)
-    {
-      regex reg_header(boundary + "\r\nContent-Disposition: ([^;]+);", regex_constants::ECMAScript);
-      auto  matches = sregex_iterator(read_buffer.begin(), read_buffer.end(), reg_header);
-
-      if (distance(matches, sregex_iterator()) > 0)
-      {
-        smatch       match    = *matches;
-        unsigned int disp_so  = match.position(1);
-        unsigned int disp_len = match.length(1);
-        unsigned int form_end = disp_so + disp_len + 1;
-        //unsigned int form_end = match.length(0);
-
-        content_disposition = read_buffer.substr(disp_so, disp_len);
-        read_buffer.erase(0, form_end);
-        parsed_state++;
-      }
-    }
-    if (parsed_state == 1)
-    {
-      static const string delimiter("\r\n");
-      size_t form_len = read_buffer.find(delimiter);
-
-      if (form_len != std::string::npos)
-      {
-        parse_cookie_values(read_buffer.substr(0, form_len), [this](const string& key, const string& val) -> bool
-        {
-          content_data[key] = val;
-          return true;
-        });
-        content_data.as_data().each([this](Data data) -> bool
-        {
-          string str = data.as<std::string>();
-
-          if (str.size() > 0)
-            str.erase(0, 1);
-          if (str.size() > 0)
-            str.erase(str.size() - 1, str.size());
-          data = str;
-	  return true;
-        });
-        read_buffer.erase(0, form_len + delimiter.length());
-        parsed_state++;
-      }
-    }
-    if (parsed_state == 2)
-    {
-      if (read_buffer.substr(0, 14) == "Content-Type: ")
-      {
-        size_t end = read_buffer.find("\r\n");
-
-        if (end != string::npos)
-        {
-          mimetype = read_buffer.substr(14, end - 14);
-          read_buffer.erase(0, end + 4);
-          parsed_state ++;
-        }
-      }
-      else if (read_buffer.substr(0, 2) == "\r\n")
-      {
-        read_buffer.erase(0, 2);
-        parsed_state++;
-      }
-    }
-    if (parsed_state == 3)
-    {
-      size_t pos = read_buffer.find(boundary);
-
-      if (mimetype == "")
-      {
-        if (pos != string::npos)
-        {
-          string field = content_data["name"];
-          string value = read_buffer.substr(0, pos - 4);
-          string ptree_key;
-
-          // From CGI parameter to Ptree parameter
-          for (size_t i = 0 ; i < field.length() ; ++i)
-          {
-            if (field[i] == '[')
-              ptree_key += '.';
-            else if (field[i] != ']')
-              ptree_key += field[i];
-          }
-          if (*ptree_key.rbegin() == '.') // is array ?
-          {
-            ptree_key.pop_back();
-            if (params[ptree_key].exists())
-              params[ptree_key].push_back(value);
-            else
-              params[ptree_key].from_vector(std::vector<std::string>({value}));
-          }
-          else
-            params[ptree_key] = value;
-          // END From CGI parameter to Ptree parameter
-
-          read_buffer.erase(0, pos);
-          parsed_state = 0;
-          blocked = false;
-        }
-      }
-      else
-      {
-        unsigned int to_copy, to_erase;
-        bool         to_close = false;
-
-        if (!(file.is_open()))
-        {
-          content_data["filepath"] = Server::singleton::require().get_temporary_path() + '/' + Crails::generate_random_string("ABCDEF012345556789", 12);
-          file.open(content_data["filepath"].as<std::string>());
-          if (!(file.is_open()))
-            logger << Logger::Info << "/!\\ Cannot open file " << content_data["filepath"].as<string>() << Logger::endl;
-        }
-        if (pos != string::npos)
-        {
-          Params::File to_push;
-
-          to_push.key            = content_data["name"].as<std::string>();
-          to_push.name           = content_data["filename"].as<std::string>();
-          to_push.mimetype       = mimetype;
-          to_push.temporary_path = content_data["filepath"].as<std::string>();
-          params.files.push_back(to_push);
-          to_erase               = pos;
-          to_copy                = pos - 2;
-          parsed_state           = 0;
-          blocked                = read_buffer.size() <= pos + boundary.size();
-          mimetype               = "";
-          to_close               = true;
-        }
-        else
-          to_copy = to_erase = read_buffer.size();
-        file.write(read_buffer.c_str(), to_copy - 2);
-        read_buffer.erase(0, to_erase - 2);
-        if (to_close)
-          file.close();
-      }
-    }
-  } while (!blocked);
+    if (c == '[')
+      key += '.';
+    else if (c != ']')
+      key += c;
+  }
+  return key;
 }
 
-static string_view get_content_type(const HttpRequest& request)
+static bool has_empty_segment(const string& key)
 {
-  auto field = request.find(HttpHeader::content_type);
-
-  if (field != request.end())
-    return string_view(field->value().data(), field->value().length());
-  return string_view();
+  return key.empty() || key.front() == '.' || key.back() == '.' || key.find("..") != string::npos;
 }
 
-static unsigned int get_content_length(const HttpRequest& request)
+static void store_field(Params& params, const string& field, const string& value)
 {
-  auto field = request.find(HttpHeader::content_length);
+  string key = cgi_to_datatree_key(field);
 
-  if (field != request.end())
-    return boost::lexical_cast<unsigned int>(field->value());
-  return 0;
+  if (key.empty())
+    return ;
+  if (key.back() == '.') // is array ?
+  {
+    key.pop_back();
+    if (has_empty_segment(key))
+      return ;
+    if (params[key].exists())
+      params[key].push_back(value);
+    else
+      params[key].from_vector(vector<string>({value}));
+  }
+  else if (!has_empty_segment(key))
+    params[key] = value;
 }
 
-void MultipartParser::initialize(Context& context)
+void MultipartParser::fail(HttpStatus status)
 {
-  optional<uint64_t> content_length;
-  const auto& request = context.connection->get_request();
-  string      type(get_content_type(request));
-  regex       get_boundary("boundary=(.*)", regex_constants::ECMAScript);
-  auto        matches  = sregex_iterator(type.begin(), type.end(), get_boundary);
-  smatch      match    = *matches;
+  if (failure == HttpStatus::ok)
+    failure = status;
+  if (file.is_open())
+    file.close();
+}
 
-  to_read      = get_content_length(request);
-  total_read   = 0;
-  boundary     = type.substr(match.position(1), match.length(1));
-  parsed_state = 0;
+void MultipartParser::part_begin(MimeHeaders&& headers)
+{
+  HeaderValue disposition = parse_header_value(headers.get("content-disposition"));
+  const string* name = disposition.param("name");
+  const string* filename = disposition.param("filename");
+
+  ignored = failed() || !name || name->empty() || boost::algorithm::to_lower_copy(disposition.value) != "form-data";
+  is_file = filename != nullptr;
+  if (ignored)
+    return ;
+  field_name = *name;
+  field_value.clear();
+  if (is_file)
+  {
+    Params::File upload;
+    HeaderValue  type = parse_header_value(headers.get("content-type"));
+
+    upload.name = sanitize_filename(*filename);
+    if (upload.name.empty()) // no file chosen
+    {
+      ignored = true;
+      return ;
+    }
+    upload.key = field_name;
+    upload.mimetype = type.value.empty() ? string("application/octet-stream") : boost::algorithm::to_lower_copy(type.value);
+    upload.temporary_path = temporary_directory + '/' + Crails::generate_random_string("ABCDEF012345556789", 12);
+    file.open(upload.temporary_path, ios::binary | ios::trunc);
+    if (!file.is_open())
+    {
+      logger << Logger::Error << "Cannot open temporary upload file " << upload.temporary_path << Logger::endl;
+      ignored = true;
+      fail(HttpStatus::internal_server_error);
+      return ;
+    }
+    params->files.push_back(std::move(upload)); // registered right away: Params removes it, even if the upload fails
+  }
+}
+
+void MultipartParser::part_data(string_view data)
+{
+  if (ignored)
+    return ;
+  if (is_file)
+  {
+    file.write(data.data(), data.size());
+    if (!file)
+    {
+      logger << Logger::Error << "Failed to write an upload to the temporary directory" << Logger::endl;
+      ignored = true;
+      fail(HttpStatus::internal_server_error);
+    }
+  }
+  else
+    field_value.append(data);
+}
+
+void MultipartParser::part_end()
+{
+  if (!ignored)
+  {
+    if (is_file)
+      file.close();
+    else
+      store_field(*params, field_name, field_value);
+  }
+  ignored = true;
+}
+
+void MultipartParser::parse(string_view chunk)
+{
+  if (failed() || !scanner)
+    return ;
+  if (scanner->feed(chunk) == MultipartScanner::Status::Failed && !failed())
+    fail(HttpStatus::bad_request);
+}
+
+bool MultipartParser::finish()
+{
+  if (!failed() && scanner && scanner->finish() != MultipartScanner::Status::Finished)
+    fail(HttpStatus::bad_request);
+  return !failed();
+}
+
+MultipartParser::Progress MultipartParser::receive(string_view chunk)
+{
+  if (failed() || !scanner)
+    return Progress::Failed;
+  if (total_read >= to_read) // more than announced: not what the client said it would send
+  {
+    fail(HttpStatus::bad_request);
+    return Progress::Failed;
+  }
+  total_read += chunk.length();
+  parse(chunk);
+  if (failed())
+    return Progress::Failed;
+  if (total_read >= to_read)
+    return finish() ? Progress::Complete : Progress::Failed;
+  return Progress::More;
+}
+
+bool MultipartParser::initialize(string_view content_type, uint64_t content_length, Params& target, string directory)
+{
+  auto boundary = MultipartScanner::boundary_from_content_type(content_type);
+
+  params     = &target;
+  to_read    = content_length;
+  total_read = 0;
+  failure    = HttpStatus::ok;
+  ignored    = true;
+  scanner.reset();
+  temporary_directory = std::move(directory);
+  if (!boundary)
+    return false;
+  MultipartHandler& handler = *this; // converted here, where the private base is accessible
+  scanner = make_unique<MultipartScanner>(*boundary, handler);
+  return true;
 }

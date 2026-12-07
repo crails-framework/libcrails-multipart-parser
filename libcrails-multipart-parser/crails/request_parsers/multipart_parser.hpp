@@ -26,6 +26,7 @@ namespace Crails
     };
 
     void on_receive(std::shared_ptr<PendingBody>, Context&, std::string_view chunk) const;
+    void reject(std::shared_ptr<PendingBody>, Context&, HttpStatus) const;
   };
 }
 
